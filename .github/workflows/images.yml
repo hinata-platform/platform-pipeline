@@ -1,0 +1,22 @@
+# Fremde Images (Datenbanken), die auf der Plattform laufen: durch dieselbe Lieferkette wie eigene Anwendungen.
+name: images
+on:
+  workflow_dispatch:
+    inputs:
+      image:
+        description: "Welches Image gebaut wird"
+        type: choice
+        options: [mongo-gateway]
+jobs:
+  mongo-gateway:
+    if: ${{ inputs.image == 'mongo-gateway' }}
+    permissions: {contents: read, packages: write}
+    uses: ./.github/workflows/platform-build.yml
+    with:
+      image: mongo
+      context: images/mongo
+      deploy_file: apps/gateway-data/mongo.yaml
+    secrets:
+      COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+      COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+      DEPLOY_REPO_KEY: ${{ secrets.DEPLOY_REPO_KEY }}
