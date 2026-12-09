@@ -1,0 +1,101 @@
+# Wiederverwendbare Lieferkette für alle Anwendungen auf der Plattform:
+# ARM64 bauen → Trivy (CRITICAL/HIGH brechen ab) → SBOM → Push nach ghcr.io/hinata-platform → cosign-Signatur und
+# SBOM-Bescheinigung (eigener Schlüssel, kein öffentliches Protokoll) → neue Prüfsumme ins Deploy-Repository (Argo CD rollt aus).
+name: platform-build
+on:
+  workflow_call:
+    inputs:
+      image:       {type: string, required: true,  description: "Name unter ghcr.io/hinata-platform, z. B. hinata-portal"}
+      deploy_file: {type: string, required: true,  description: "Datei im Deploy-Repository, deren image-Zeile gesetzt wird"}
+      container:   {type: string, required: false, default: "", description: "Nur die image-Zeile ersetzen, die auf dieses Image zeigt (Standard: Name des Images)"}
+      context:     {type: string, required: false, default: "."}
+      dockerfile:  {type: string, required: false, default: "Dockerfile"}
+      target:      {type: string, required: false, default: ""}
+      build_args:  {type: string, required: false, default: ""}
+    secrets:
+      COSIGN_PRIVATE_KEY: {required: true}
+      COSIGN_PASSWORD:    {required: true}
+      DEPLOY_REPO_KEY:    {required: true}
+    outputs:
+      digest: {value: "${{ jobs.build.outputs.digest }}"}
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    permissions: {contents: read, packages: write}
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    env:
+      IMAGE: ghcr.io/hinata-platform/${{ inputs.image }}
+      HARBOR_IMAGE: harbor.prod.internal/ghcr/hinata-platform/${{ inputs.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Image bauen (ARM64, nur lokal)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.context }}/${{ inputs.dockerfile }}
+          target: ${{ inputs.target }}
+          build-args: ${{ inputs.build_args }}
+          platforms: linux/arm64
+          load: true
+          tags: ${{ env.IMAGE }}:${{ github.sha }}
+          provenance: false
+          sbom: false
+      - name: Trivy – kritische und hohe Lücken brechen ab
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE }}:${{ github.sha }}
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+          ignore-unfixed: false
+          version: v0.77.0
+      - name: SBOM (CycloneDX)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE }}:${{ github.sha }}
+          format: cyclonedx
+          output: sbom.cdx.json
+          version: v0.77.0
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push und Prüfsumme
+        id: push
+        run: |
+          docker push "$IMAGE:$GITHUB_SHA"
+          echo "digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$GITHUB_SHA" | cut -d@ -f2)" >> "$GITHUB_OUTPUT"
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.6
+      - name: Signieren und SBOM bescheinigen
+        env:
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          cosign signing-config create --out "$RUNNER_TEMP/sc.json"
+          cosign sign --yes --signing-config "$RUNNER_TEMP/sc.json" --key env://COSIGN_PRIVATE_KEY "$IMAGE@$DIGEST"
+          cosign attest --yes --signing-config "$RUNNER_TEMP/sc.json" --key env://COSIGN_PRIVATE_KEY --type cyclonedx --predicate sbom.cdx.json "$IMAGE@$DIGEST"
+          echo "DIGEST=$DIGEST" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Neue Prüfsumme ins Deploy-Repository schreiben
+        env:
+          DEPLOY_KEY: ${{ secrets.DEPLOY_REPO_KEY }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          DEPLOY_FILE: ${{ inputs.deploy_file }}
+          NAME: ${{ inputs.container || inputs.image }}
+        run: |
+          install -d -m 700 ~/.ssh && printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/deploy && chmod 600 ~/.ssh/deploy
+          echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" >> ~/.ssh/known_hosts
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/deploy -o IdentitiesOnly=yes"
+          git config --global user.name "pipeline" && git config --global user.email "pipeline@hinata-platform.invalid"
+          for versuch in 1 2 3; do
+            rm -rf "$RUNNER_TEMP/d"; git clone -q --depth 1 git@github.com:hinata-platform/deploy.git "$RUNNER_TEMP/d"; cd "$RUNNER_TEMP/d"
+            grep -q "image: .*/hinata-platform/$NAME[@:]" "$DEPLOY_FILE" || { echo "keine image-Zeile für $NAME in $DEPLOY_FILE"; exit 1; }
+            sed -i -E "s|^([[:space:]]*(- )?image: ).*/hinata-platform/$NAME[@:].*|\\1$HARBOR_IMAGE@$DIGEST|" "$DEPLOY_FILE"
+            git commit -qam "$NAME: $DIGEST" || { echo "keine Änderung"; exit 0; }
+            git push -q && exit 0
+            echo "Push abgelehnt (anderer Lauf war schneller), Versuch $versuch"; cd /; sleep $((RANDOM % 10 + 3))
+          done; exit 1
