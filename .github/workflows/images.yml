@@ -6,7 +6,7 @@ on:
       image:
         description: "Welches Image gebaut wird"
         type: choice
-        options: [mongo-gateway]
+        options: [mongo-gateway, mongo-server, seaweedfs]
 jobs:
   mongo-gateway:
     if: ${{ inputs.image == 'mongo-gateway' }}
@@ -16,6 +16,30 @@ jobs:
       image: mongo
       context: images/mongo
       deploy_file: apps/gateway-data/mongo.yaml
+    secrets:
+      COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+      COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+      DEPLOY_REPO_KEY: ${{ secrets.DEPLOY_REPO_KEY }}
+  mongo-server:
+    if: ${{ inputs.image == 'mongo-server' }}
+    permissions: {contents: read, packages: write}
+    uses: ./.github/workflows/platform-build.yml
+    with:
+      image: mongo
+      context: images/mongo
+      deploy_file: apps/server-data/mongo.yaml
+    secrets:
+      COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+      COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+      DEPLOY_REPO_KEY: ${{ secrets.DEPLOY_REPO_KEY }}
+  seaweedfs:
+    if: ${{ inputs.image == 'seaweedfs' }}
+    permissions: {contents: read, packages: write}
+    uses: ./.github/workflows/platform-build.yml
+    with:
+      image: seaweedfs
+      context: images/seaweedfs
+      deploy_file: apps/server-data/seaweedfs.yaml
     secrets:
       COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
       COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
